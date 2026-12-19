@@ -1,12 +1,11 @@
 # =========================
-# Python & Environnement
+# Python
 # =========================
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
-env/
 build/
 develop-eggs/
 dist/
@@ -24,9 +23,12 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 
 # =========================
-# Environnements virtuels
+# Virtual environments
 # =========================
 venv/
 .venv/
@@ -36,9 +38,8 @@ pip-log.txt
 pip-delete-this-directory.txt
 
 # =========================
-# Data & Machine Learning
+# Data and model artifacts
 # =========================
-# /!\ TRÈS IMPORTANT : On ne pousse jamais les données brutes sur Git !
 *.csv
 *.dat
 *.jsonl
@@ -46,15 +47,18 @@ pip-delete-this-directory.txt
 *.h5
 *.pkl
 *.model
+*.ubj
+.checkpoints/
+artifacts/
 
-# Fichiers spécifiques au projet (par sécurité)
 aave_raw_users.jsonl
 aave_liquidated_users.jsonl
 aave_dataset_advanced.csv
 aave_dataset_balanced.csv
+predictions.csv
 
 # =========================
-# IDE & OS
+# IDE, OS, secrets
 # =========================
 .vscode/
 .idea/
@@ -62,6 +66,4 @@ aave_dataset_balanced.csv
 *.swp
 .DS_Store
 Thumbs.db
-# Secrets
 .env
-

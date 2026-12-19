@@ -1,197 +1,318 @@
-import json
-import os
+"""Extract Aave account snapshots from The Graph with resumable pagination."""
+
+from __future__ import annotations
+
+import argparse
+import logging
 import time
+from pathlib import Path
+from typing import Any
 
-import requests
-from dotenv import load_dotenv
+from checkpoint import (
+    append_jsonl,
+    checkpoint_path,
+    load_checkpoint,
+    load_seen_ids,
+    reset_output,
+    save_checkpoint,
+)
+from config import (
+    DEFAULT_CHECKPOINT_DIR,
+    DEFAULT_HEALTHY_OUTPUT,
+    DEFAULT_PAGE_SIZE,
+    DEFAULT_POSITION_PAGE_SIZE,
+    MAX_PAGE_SIZE,
+    SLEEP_BETWEEN_PAGES_SECONDS,
+)
+from graph_client import GraphClient
+from logging_config import configure_logging
+from queries import (
+    ACCOUNT_POSITIONS_PAGE_LATEST_QUERY,
+    ACCOUNT_POSITIONS_PAGE_QUERY,
+    HEALTHY_ACCOUNTS_LATEST_QUERY,
+    HEALTHY_ACCOUNTS_QUERY,
+)
 
-load_dotenv(override=True)
-API_KEY = (os.getenv("GRAPH_API_KEY") or "").strip().strip('"').strip("'")
-SUBGRAPH_ID = "6yuf1C49aWEscgk5n9D1DekeG1BCk5Z9imJYJT3sVmAT"
-API_URL = f"https://gateway.thegraph.com/api/{API_KEY}/subgraphs/id/{SUBGRAPH_ID}"
-OUTPUT_FILE = "aave_raw_users.jsonl"
-
-REQUEST_TIMEOUT_SECONDS = 60
-MAX_RETRIES = 3
-SAVE_EVERY_N_ITERATIONS = 5
-SLEEP_BETWEEN_PAGES_SECONDS = 0.5
-RETRY_BACKOFF_BASE_SECONDS = 1
+LOGGER = logging.getLogger(__name__)
 
 
-def validate_graph_api_access():
-    if not API_KEY:
-        return False, "GRAPH_API_KEY is missing in .env"
-
-    if API_KEY.lower() == "your_api_key_here":
-        return False, "GRAPH_API_KEY is still a placeholder value"
-
-    # Fast preflight query to fail early with a clear auth/subgraph message.
-    probe_query = "{ _meta { block { number } } }"
-    try:
-        response = requests.post(
-            API_URL,
-            json={"query": probe_query},
-            headers={"Content-Type": "application/json"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Extract Aave account snapshots. By default this uses the latest "
+            "indexed subgraph block (live mode). Pass --snapshot-block to "
+            "time-travel to a historical block."
         )
-    except requests.RequestException as error:
-        return False, f"Gateway connectivity error: {error}"
+    )
+    parser.add_argument("--output", default=DEFAULT_HEALTHY_OUTPUT)
+    parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE)
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help="Stop after this many pages (useful for smoke tests).",
+    )
+    parser.add_argument(
+        "--snapshot-block",
+        default="latest",
+        help="latest, or an integer Polygon block number for time-travel.",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=str(DEFAULT_CHECKPOINT_DIR),
+    )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Resume from the persisted last_id checkpoint when present.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Delete existing output/checkpoint and start from the beginning.",
+    )
+    parser.add_argument("--verbose", action="store_true")
+    return parser.parse_args(argv)
 
+
+def _clamp_page_size(page_size: int) -> int:
+    if page_size < 1:
+        raise ValueError("--page-size must be >= 1")
+    return min(page_size, MAX_PAGE_SIZE)
+
+
+def _parse_snapshot_block(raw_value: str) -> int | None:
+    if raw_value == "latest":
+        return None
     try:
-        payload = response.json()
-    except ValueError:
-        return False, f"Gateway returned non-JSON response (HTTP {response.status_code})"
-
-    if response.status_code != 200:
-        return False, (
-            f"Gateway HTTP error {response.status_code}: "
-            f"{str(payload)[:300]}"
-        )
-
-    errors = payload.get("errors", [])
-    if errors:
-        error_message = str(errors[0].get("message", "")).lower()
-        if "api key not found" in error_message or "auth error" in error_message:
-            return False, (
-                "Graph API key is invalid/revoked or not recognized by the gateway."
-            )
-        return False, f"GraphQL preflight error: {errors}"
-
-    return True, "Graph API preflight check passed"
+        block_number = int(raw_value)
+    except ValueError as error:
+        raise ValueError("--snapshot-block must be 'latest' or an integer") from error
+    if block_number < 1:
+        raise ValueError("--snapshot-block must be >= 1")
+    return block_number
 
 
-def build_query(last_id):
-    return f"""
-    {{
-      accounts(first: 100, orderBy: id, orderDirection: asc, where: {{id_gt: "{last_id}"}}) {{
-        id
-        positions {{
-          side
-          balance
-          market {{
-            inputToken {{
-              symbol
-              decimals
-            }}
-          }}
-        }}
-        liquidates(first: 1) {{
-          timestamp
-        }}
-      }}
-    }}
-    """
+def fetch_remaining_positions(
+    client: GraphClient,
+    account_id: str,
+    existing_positions: list[dict[str, Any]],
+    snapshot_block: int | None,
+    position_page_size: int = DEFAULT_POSITION_PAGE_SIZE,
+) -> list[dict[str, Any]]:
+    """Paginate nested positions when the first page is saturated."""
+    positions = list(existing_positions)
+    if len(existing_positions) < position_page_size:
+        return positions
 
-
-def append_jsonl(users, output_path):
-    if not users:
-        return
-    with open(output_path, "a", encoding="utf-8") as file:
-        for user in users:
-            file.write(json.dumps(user, ensure_ascii=True) + "\n")
-
-
-def fetch_page_with_retry(query):
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            response = requests.post(
-                API_URL,
-                json={"query": query},
-                headers={"Content-Type": "application/json"},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-        except requests.RequestException as error:
-            print(f"[Retry {attempt}/{MAX_RETRIES}] Network error: {error}")
-            if attempt == MAX_RETRIES:
-                return None, "network_error"
-            time.sleep(RETRY_BACKOFF_BASE_SECONDS * attempt)
-            continue
-
-        if response.status_code != 200:
-            print(
-                f"[Retry {attempt}/{MAX_RETRIES}] HTTP {response.status_code}: "
-                f"{response.text[:300]}"
-            )
-            if attempt == MAX_RETRIES:
-                return None, "http_error"
-            time.sleep(RETRY_BACKOFF_BASE_SECONDS * attempt)
-            continue
-
-        try:
-            payload = response.json()
-        except ValueError:
-            print(f"[Retry {attempt}/{MAX_RETRIES}] Invalid JSON in response.")
-            if attempt == MAX_RETRIES:
-                return None, "invalid_json"
-            time.sleep(RETRY_BACKOFF_BASE_SECONDS * attempt)
-            continue
-
-        if payload.get("errors"):
-            print(f"[Retry {attempt}/{MAX_RETRIES}] GraphQL errors: {payload['errors']}")
-            if attempt == MAX_RETRIES:
-                return None, "graphql_error"
-            time.sleep(RETRY_BACKOFF_BASE_SECONDS * attempt)
-            continue
-
-        users = payload.get("data", {}).get("accounts", [])
-        return users, None
-
-    return None, "unknown_error"
-
-
-def fetch_all_aave_users():
-    is_valid, validation_message = validate_graph_api_access()
-    if not is_valid:
-        raise RuntimeError(f"Preflight failed: {validation_message}")
-    print(validation_message)
-
-    last_id = ""
-    iteration = 0
-    total_users = 0
-    pending_users = []
-
-    print("Starting Aave extraction...")
-    print(f"Incremental output file: {OUTPUT_FILE}")
-
+    last_id = str(existing_positions[-1]["id"])
     while True:
-        query = build_query(last_id)
-        page_data, error_type = fetch_page_with_retry(query)
-
-        if error_type:
-            print(f"Stopping extraction due to repeated API failure: {error_type}")
+        if snapshot_block is None:
+            data = client.execute(
+                ACCOUNT_POSITIONS_PAGE_LATEST_QUERY,
+                {
+                    "accountId": account_id,
+                    "lastId": last_id,
+                    "positionFirst": position_page_size,
+                },
+            )
+        else:
+            data = client.execute(
+                ACCOUNT_POSITIONS_PAGE_QUERY,
+                {
+                    "accountId": account_id,
+                    "lastId": last_id,
+                    "positionFirst": position_page_size,
+                    "block": snapshot_block,
+                },
+            )
+        page = data.get("positions") or []
+        if not page:
             break
-
-        if not page_data:
-            print("No more data returned by API. Extraction complete.")
-            break
-
-        iteration += 1
-        total_users += len(page_data)
-        pending_users.extend(page_data)
-        new_last_id = page_data[-1]["id"]
+        positions.extend(page)
+        new_last_id = str(page[-1]["id"])
         if new_last_id == last_id:
-            print("Detected non-advancing pagination cursor. Stopping to avoid infinite loop.")
+            LOGGER.warning(
+                "Position pagination stalled for account %s at id %s",
+                account_id,
+                last_id,
+            )
             break
         last_id = new_last_id
+        if len(page) < position_page_size:
+            break
+    return positions
 
-        print(
-            f"Iteration {iteration}: fetched {len(page_data)} users "
-            f"(total: {total_users}, last_id: {last_id})"
+
+def enrich_account_snapshot(
+    client: GraphClient,
+    account: dict[str, Any],
+    snapshot_block: int,
+    snapshot_timestamp: int | None,
+    is_liquidated: int,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    positions = fetch_remaining_positions(
+        client,
+        account_id=str(account["id"]),
+        existing_positions=list(account.get("positions") or []),
+        snapshot_block=snapshot_block,
+    )
+    record = {
+        "id": account["id"],
+        "liquidationCount": account.get("liquidationCount", 0),
+        "openPositionCount": account.get("openPositionCount", 0),
+        "positions": positions,
+        "snapshot_block": snapshot_block,
+        "snapshot_timestamp": snapshot_timestamp,
+        "is_liquidated": is_liquidated,
+        "sample_source": "healthy",
+    }
+    if extra:
+        record.update(extra)
+    return record
+
+
+def fetch_healthy_page(
+    client: GraphClient,
+    last_id: str,
+    page_size: int,
+    snapshot_block: int | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    variables: dict[str, Any] = {
+        "lastId": last_id,
+        "pageSize": page_size,
+        "positionFirst": DEFAULT_POSITION_PAGE_SIZE,
+    }
+    if snapshot_block is None:
+        data = client.execute(HEALTHY_ACCOUNTS_LATEST_QUERY, variables)
+    else:
+        variables["block"] = snapshot_block
+        data = client.execute(HEALTHY_ACCOUNTS_QUERY, variables)
+    accounts = data.get("accounts") or []
+    meta_block = ((data.get("_meta") or {}).get("block")) or {}
+    return accounts, meta_block
+
+
+def extract_healthy_accounts(
+    client: GraphClient,
+    output_path: Path,
+    checkpoint_dir: Path,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    max_pages: int | None = None,
+    snapshot_block: int | None = None,
+    resume: bool = True,
+    overwrite: bool = False,
+    sleep_seconds: float = SLEEP_BETWEEN_PAGES_SECONDS,
+) -> int:
+    page_size = _clamp_page_size(page_size)
+    ckpt_path = checkpoint_path(checkpoint_dir, "extract_healthy")
+
+    if overwrite:
+        reset_output(output_path)
+        if ckpt_path.exists():
+            ckpt_path.unlink()
+
+    checkpoint = load_checkpoint(ckpt_path) if resume and not overwrite else {}
+    last_id = str(checkpoint.get("last_id") or "")
+    pages_completed = int(checkpoint.get("pages_completed") or 0)
+    seen_ids = load_seen_ids(output_path) if resume and not overwrite else set()
+
+    LOGGER.info("Starting healthy-account extraction to %s", output_path)
+    if last_id:
+        LOGGER.info("Resuming from last_id=%s after %s pages", last_id, pages_completed)
+
+    total_written = 0
+    pages_this_run = 0
+    while True:
+        if max_pages is not None and pages_this_run >= max_pages:
+            LOGGER.info("Reached --max-pages=%s; stopping", max_pages)
+            break
+
+        accounts, meta_block = fetch_healthy_page(client, last_id, page_size, snapshot_block)
+        if not accounts:
+            LOGGER.info("No more accounts returned; extraction complete")
+            break
+
+        resolved_block = snapshot_block
+        if resolved_block is None:
+            resolved_block = int(meta_block["number"])
+        snapshot_timestamp = (
+            int(meta_block["timestamp"]) if meta_block.get("timestamp") is not None else None
         )
 
-        if iteration % SAVE_EVERY_N_ITERATIONS == 0:
-            append_jsonl(pending_users, OUTPUT_FILE)
-            print(f"Saved {len(pending_users)} users to {OUTPUT_FILE}")
-            pending_users = []
+        page_records: list[dict[str, Any]] = []
+        for account in accounts:
+            account_id = str(account["id"])
+            if account_id in seen_ids:
+                continue
+            record = enrich_account_snapshot(
+                client,
+                account,
+                snapshot_block=resolved_block,
+                snapshot_timestamp=snapshot_timestamp,
+                is_liquidated=0,
+            )
+            page_records.append(record)
+            seen_ids.add(account_id)
 
-        time.sleep(SLEEP_BETWEEN_PAGES_SECONDS)
+        new_last_id = str(accounts[-1]["id"])
+        if new_last_id == last_id:
+            LOGGER.error("Non-advancing account pagination cursor at %s", last_id)
+            break
 
-    if pending_users:
-        append_jsonl(pending_users, OUTPUT_FILE)
-        print(f"Saved final {len(pending_users)} users to {OUTPUT_FILE}")
+        written = append_jsonl(page_records, output_path)
+        total_written += written
+        last_id = new_last_id
+        pages_completed += 1
+        pages_this_run += 1
+        save_checkpoint(
+            ckpt_path,
+            {
+                "last_id": last_id,
+                "pages_completed": pages_completed,
+                "output": str(output_path),
+                "snapshot_block": resolved_block,
+            },
+        )
+        LOGGER.info(
+            "Page %s: wrote %s accounts (cursor=%s, snapshot_block=%s)",
+            pages_completed,
+            written,
+            last_id,
+            resolved_block,
+        )
+        if sleep_seconds:
+            time.sleep(sleep_seconds)
 
-    print(f"Extraction finished. Total users fetched: {total_users}")
+    LOGGER.info("Healthy extraction finished; wrote %s new accounts", total_written)
+    return total_written
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    configure_logging(args.verbose)
+    snapshot_block = _parse_snapshot_block(args.snapshot_block)
+    if snapshot_block is None:
+        LOGGER.info("Live mode: snapshotting accounts at the latest indexed subgraph block")
+    else:
+        LOGGER.info("Historical mode: snapshotting accounts at block %s", snapshot_block)
+
+    with GraphClient() as client:
+        client.preflight()
+        extract_healthy_accounts(
+            client=client,
+            output_path=Path(args.output),
+            checkpoint_dir=Path(args.checkpoint_dir),
+            page_size=args.page_size,
+            max_pages=args.max_pages,
+            snapshot_block=snapshot_block,
+            resume=args.resume,
+            overwrite=args.overwrite,
+        )
+    return 0
 
 
 if __name__ == "__main__":
-    fetch_all_aave_users()
+    raise SystemExit(main())
