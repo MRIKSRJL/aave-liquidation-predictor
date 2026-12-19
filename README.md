@@ -1,75 +1,70 @@
 # Aave DeFi Liquidation Predictor
 
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![Model](https://img.shields.io/badge/Model-XGBoost-orange)
 ![Domain](https://img.shields.io/badge/Domain-DeFi%20Risk-purple)
-![PR--AUC](https://img.shields.io/badge/PR--AUC-0.0886-lightgrey)
-![Class1 Recall](https://img.shields.io/badge/Class1%20Recall-0.20-lightgrey)
+![License](https://img.shields.io/badge/License-MIT-green)
 ![Security](https://img.shields.io/badge/Security-Secrets%20Hygiene-success)
 
-End-to-end Machine Learning pipeline to detect liquidation risk on Aave (Polygon) from on-chain data.  
-The project combines secure data extraction, financial feature engineering, and imbalanced classification with XGBoost.
+End-to-end machine learning pipeline for liquidation-risk detection on Aave V3 (Polygon). The project extracts time-aligned account snapshots from The Graph, engineers Health Factor and USD risk features, and trains a calibrated XGBoost classifier.
 
 ## TL;DR
 
-- Built a secure ELT + ML pipeline for DeFi liquidation-risk detection on Aave (Polygon).
-- Added production-minded extraction controls: timeout, retry/backoff, GraphQL error handling, pagination safety, and incremental persistence.
-- Engineered USD risk features and concentration/composition proxies from on-chain positions.
-- Evaluated imbalanced classification with PR-AUC, threshold sweeps, and cost-sensitive decision rules.
-- Latest holdout baseline: PR-AUC `0.0886` with explicit minority-class trade-off analysis.
+- Extraction talks to The Graph with a Bearer API key, retries with backoff and jitter, and persists a pagination cursor so jobs can resume.
+- Liquidated accounts are snapshotted at `blockNumber - 1` so features describe pre-liquidation state.
+- Feature engineering uses subgraph USD prices from the snapshot block, computes a true Health Factor, and applies the same inclusion rules to healthy and liquidated accounts.
+- Training uses a temporal split when timestamps exist, selects hyperparameters and the decision threshold on validation data, calibrates probabilities, and evaluates once on the test set.
+- Published metrics from earlier snapshot-biased runs are historical only. Re-extract pre-liquidation data and retrain before treating any score as a benchmark.
 
 ## Why This Project
 
-Liquidations in DeFi are rare but high-impact events. This creates a realistic quantitative finance challenge:
+Liquidations in DeFi are rare and high-impact. The modeling problem combines:
 
-- Severe class imbalance (few liquidations vs many healthy accounts)
-- Noisy on-chain state
-- Operational trade-off between false alarms and missed liquidations
-
-This repository is designed as a production-minded portfolio project with explicit security controls and robust data collection.
+- Severe class imbalance
+- Time-sensitive on-chain state
+- An operational trade-off between missed liquidations and false alarms
 
 ## Pipeline Overview
 
-### 1) Data Extraction
+### 1) Data extraction
 
-- `extract.py`: collects account cohorts from The Graph subgraph
-- `extract_liquidated.py`: collects targeted liquidated accounts (`liquidatee`)
-- Implements:
-  - retry with backoff
-  - request timeouts
-  - GraphQL error handling (including HTTP 200 + `errors`)
-  - pagination safeguard against non-advancing cursors
-  - incremental `.jsonl` persistence to reduce crash data loss
+- `extract.py` pages through `accounts` and writes healthy snapshots.
+- `extract_liquidated.py` pages through `liquidates` using the **event** `id` as the cursor, then time-travels each `liquidatee` to the block before the liquidation.
+- Shared GraphQL client: `graph_client.py`.
+- Both extractors support `--resume`, `--overwrite`, `--max-pages`, and `--page-size`.
 
-### 2) Feature Engineering
+Live workflow against The Graph:
 
-- `feature_engineering.py` merges healthy and liquidated cohorts
-- Converts token balances to USD using CoinGecko prices
-- Core features:
-  - `total_collateral_usd`
-  - `total_debt_usd`
-  - `ltv`
-  - `num_positions`
-- Additional risk proxy features:
-  - `num_lend_positions`
-  - `num_borrow_positions`
-  - `num_debt_assets`
-  - `debt_stable_share`
-  - `collateral_volatile_share`
-  - `debt_concentration_hhi`
-  - `collateral_concentration_hhi`
+1. Copy `.env.example` to `.env` and set `GRAPH_API_KEY`.
+2. Run `python extract.py` to snapshot accounts at the latest indexed block. Pass `--snapshot-block <n>` for a historical healthy cohort.
+3. Run `python extract_liquidated.py` to collect liquidation events and pre-liquidation account state.
+4. Each written record stores `snapshot_block` and `snapshot_timestamp`.
 
-### 3) Model Training and Evaluation
+The Graph gateway URL does **not** include the API key. Requests send `Authorization: Bearer <key>`.
 
-- `train_model.py` trains XGBoost for binary classification (`is_liquidated`)
-- Handles imbalance with dynamic `scale_pos_weight`
-- Evaluates:
-  - confusion matrix
-  - classification report
-  - PR-AUC (Average Precision)
-  - threshold sweep (precision/recall trade-off)
-  - business-cost thresholding (`FN` weighted more than `FP`)
-- Compares baseline training vs controlled undersampling
+### 2) Feature engineering
+
+`feature_engineering.py` builds one row per borrower snapshot:
+
+- USD collateral and debt from open positions (`balance > 0`)
+- True Health Factor from collateral value weighted by each market `liquidationThreshold`
+- LTV, with insolvency (`collateral = 0` and `debt > 0`) recorded as missing LTV plus `is_insolvent = 1`
+- Composition and concentration features
+- Identical inclusion rules for both cohorts: keep accounts with open debt
+
+Default pricing uses `inputTokenPriceUSD` / `lastPriceUSD` captured at the snapshot block. `--price-source historical` uses CoinGecko daily prices for the snapshot date. `--price-source live` uses today's spot prices and is intended only for live scoring.
+
+### 3) Training and inference
+
+`train_model.py`:
+
+- Splits chronologically when `snapshot_timestamp` is present, otherwise uses a stratified train/validation/test fallback
+- Tunes a small hyperparameter grid and the decision threshold on validation predictions
+- Fits sigmoid (Platt) calibration on validation scores
+- Evaluates once on the untouched test set and reports trivial always-negative / always-positive business costs
+- Saves `artifacts/model.ubj`, `artifacts/model.json`, `artifacts/metadata.json`, and `artifacts/calibration.json`
+
+`predict.py` loads those artifacts and writes calibrated probabilities.
 
 ## Project Structure
 
@@ -79,9 +74,19 @@ This repository is designed as a production-minded portfolio project with explic
 |- extract_liquidated.py
 |- feature_engineering.py
 |- train_model.py
+|- predict.py
+|- graph_client.py
+|- queries.py
+|- prices.py
+|- checkpoint.py
+|- config.py
+|- tests/
 |- requirements.txt
+|- requirements-dev.txt
+|- pyproject.toml
 |- .env.example
-|- .gitignore
+|- .github/workflows/ci.yml
+|- LICENSE
 |- README.md
 ```
 
@@ -89,21 +94,17 @@ This repository is designed as a production-minded portfolio project with explic
 
 ### Prerequisites
 
-- Python 3.8+
-- Git (optional, for version control)
+- Python 3.10+
 
 ### Installation
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate   # Linux/Mac
-# .venv\Scripts\activate    # Windows PowerShell
-pip install -r requirements.txt
+source .venv/bin/activate
+pip install -r requirements-dev.txt
 ```
 
 ## Environment Variables
-
-Create a local `.env` file from `.env.example`:
 
 ```bash
 cp .env.example .env
@@ -115,88 +116,70 @@ Set:
 GRAPH_API_KEY=your_graph_api_key_here
 ```
 
+The placeholder `your_graph_api_key_here` is rejected by the extraction preflight check.
+
 ## Run the Pipeline
 
-Execute in this order:
-
 ```bash
-python extract.py
-python extract_liquidated.py
+python extract.py --max-pages 5
+python extract_liquidated.py --max-pages 5
 python feature_engineering.py
 python train_model.py
+python predict.py --input aave_dataset_advanced.csv --output predictions.csv
 ```
 
-Expected generated artifacts (local only, ignored by Git):
+Useful extraction flags:
+
+```bash
+python extract.py --snapshot-block latest --resume --page-size 100
+python extract.py --overwrite --snapshot-block 55000000
+python extract_liquidated.py --overwrite --max-pages 20
+```
+
+Generated local artifacts (gitignored):
 
 - `aave_raw_users.jsonl`
 - `aave_liquidated_users.jsonl`
 - `aave_dataset_advanced.csv`
+- `.checkpoints/`
+- `artifacts/`
 
-## Current Results (Latest Run)
+## Metrics
 
-Dataset:
+Earlier README numbers (for example holdout PR-AUC `0.0886`) came from a pipeline that mixed post-liquidation snapshots, live spot prices, and threshold tuning on the test set. Those figures are **not** regenerated here.
 
-- Rows: `4,997`
-- Features used by model: `11`
-- Positive class support in test split: `41 / 1000`
+After pulling this revision:
 
-Model comparison (holdout):
+1. Re-extract healthy and liquidated cohorts with the commands above.
+2. Rebuild `aave_dataset_advanced.csv`.
+3. Retrain and read metrics from `artifacts/metadata.json`.
 
-- Baseline PR-AUC: `0.0886`
-- Undersampled PR-AUC: `0.0674`
-- Selected model: `Baseline`
+Until that fresh run exists, treat model quality as unmeasured on the corrected dataset.
 
-Baseline confusion matrix at threshold `0.50`:
+## Tests and Lint
 
-- True Negatives: `846`
-- False Positives: `113`
-- False Negatives: `33`
-- True Positives: `8`
+```bash
+ruff check .
+ruff format --check .
+pytest
+```
 
-Business-cost thresholding example (`FN cost = 5`, `FP cost = 1`):
-
-- Cost-optimized threshold from tested grid: `0.70`
-- Cost: `233`
-- Precision (class 1): `0.065`
-- Recall (class 1): `0.073`
+Tests mock The Graph and do not require a live API key.
 
 ## Security Notes
 
 - `.env` is excluded by `.gitignore`
-- `.env.example` contains placeholders only
-- No API keys should ever be committed
-- Data artifacts (`.csv`, `.jsonl`, model binaries) are ignored
-- If a key is exposed, rotate/revoke it immediately in The Graph dashboard
-
-Pre-push checks:
-
-```bash
-git ls-files .env
-git ls-files "*.csv" "*.jsonl" "*.pkl" "*.model"
-```
-
-Both commands should return no tracked secret/data artifacts.
+- `.env.example` contains a placeholder only
+- The API key is sent as a Bearer header so it is less likely to leak through URL or request logs
+- Data artifacts, checkpoints, and model binaries are ignored
+- If a key is exposed, rotate it immediately in The Graph dashboard
 
 ## Limitations
 
-- Current predictive signal for minority class remains weak (low precision/recall for class 1)
-- Uses snapshot-style pricing rather than fully time-aligned historical market context
-- Not production trading infrastructure and not financial advice
+- Nested position pages are capped at 1,000 rows per request; the extractor paginates further when a page is saturated
+- Historical CoinGecko lookups are rate-limited; subgraph snapshot prices are the default
+- This is a research pipeline, not production trading infrastructure and not financial advice
 
-## Next Improvements
+## License
 
-- Add temporal and market-regime features
-- Introduce probability calibration and threshold policies by risk appetite
-- Evaluate alternative imbalance strategies (focal loss, ensemble methods)
-- Add experiment tracking and reproducible model artifacts
-
-## Recruiter Notes
-
-This project demonstrates:
-
-- Data extraction reliability (timeouts, retries, pagination guards)
-- Security hygiene for public repositories
-- Feature engineering on blockchain financial state
-- Imbalanced learning evaluation beyond accuracy (PR-AUC, threshold economics)
-
-It is intended as a practical, security-aware ML engineering portfolio case study.
+MIT. See [LICENSE](LICENSE).
