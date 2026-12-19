@@ -116,7 +116,7 @@ def test_packaging_files_exist() -> None:
     assert icon_path().exists()
 
 
-def test_desktop_window_has_modeliser_button() -> None:
+def _desktop_app():
     try:
         root = tk.Tk()
     except tk.TclError:
@@ -124,6 +124,95 @@ def test_desktop_window_has_modeliser_button() -> None:
     root.withdraw()
     from desktop_ui import DesktopApp
 
-    app = DesktopApp(root)
+    return root, DesktopApp(root)
+
+
+def test_desktop_window_has_modeliser_button() -> None:
+    root, app = _desktop_app()
     assert app.model_button["text"] == "Modéliser"
     root.destroy()
+
+
+def test_desktop_fresh_demo_draw_uses_distinct_seeds() -> None:
+    root, app = _desktop_app()
+    try:
+        assert app.random_draw_var.get() is True
+        assert str(app.seed_entry["state"]) == "disabled"
+        first = app._request_from_form()
+        second = app._request_from_form()
+        assert first.data_source == "demo"
+        assert first.demo_seed != second.demo_seed
+        assert first.random_state == first.demo_seed
+        assert second.random_state == second.demo_seed
+        left = generate_demo_dataset(n_rows=80, seed=first.demo_seed)
+        right = generate_demo_dataset(n_rows=80, seed=second.demo_seed)
+        assert not left.equals(right)
+    finally:
+        root.destroy()
+
+
+def test_desktop_fixed_seed_demo_runs_are_deterministic() -> None:
+    root, app = _desktop_app()
+    try:
+        app.random_draw_var.set(False)
+        app._sync_seed_controls()
+        app.seed_var.set("42")
+        assert str(app.seed_entry["state"]) == "normal"
+        first = app._request_from_form()
+        second = app._request_from_form()
+        assert first.demo_seed == second.demo_seed == 42
+        assert first.random_state == second.random_state == 42
+        left = generate_demo_dataset(n_rows=80, seed=first.demo_seed)
+        right = generate_demo_dataset(n_rows=80, seed=second.demo_seed)
+        assert left.equals(right)
+    finally:
+        root.destroy()
+
+
+def test_consecutive_demo_modeling_runs_follow_seed_mode(tmp_path: Path) -> None:
+    fresh_left = run_modeling_sync(
+        ModelingRequest(
+            data_source="demo",
+            demo_rows=80,
+            demo_seed=101,
+            random_state=101,
+            search_preset="fast",
+            artifacts_dir=tmp_path / "fresh_left",
+        )
+    )
+    fresh_right = run_modeling_sync(
+        ModelingRequest(
+            data_source="demo",
+            demo_rows=80,
+            demo_seed=202,
+            random_state=202,
+            search_preset="fast",
+            artifacts_dir=tmp_path / "fresh_right",
+        )
+    )
+    assert fresh_left.metadata["test_metrics"] != fresh_right.metadata["test_metrics"] or (
+        not fresh_left.test_predictions.equals(fresh_right.test_predictions)
+    )
+
+    fixed_left = run_modeling_sync(
+        ModelingRequest(
+            data_source="demo",
+            demo_rows=80,
+            demo_seed=42,
+            random_state=42,
+            search_preset="fast",
+            artifacts_dir=tmp_path / "fixed_left",
+        )
+    )
+    fixed_right = run_modeling_sync(
+        ModelingRequest(
+            data_source="demo",
+            demo_rows=80,
+            demo_seed=42,
+            random_state=42,
+            search_preset="fast",
+            artifacts_dir=tmp_path / "fixed_right",
+        )
+    )
+    assert fixed_left.metadata["test_metrics"] == fixed_right.metadata["test_metrics"]
+    assert fixed_left.test_predictions.equals(fixed_right.test_predictions)

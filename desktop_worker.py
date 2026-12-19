@@ -98,7 +98,9 @@ def load_request_dataset(
         {
             "stage": "load",
             "done": True,
-            "message": f"Jeu de démonstration généré ({len(frame)} comptes)",
+            "message": (
+                f"Jeu de démonstration généré ({len(frame)} comptes, seed {request.demo_seed})"
+            ),
             "progress": 0.08,
         }
     )

@@ -19,7 +19,12 @@ from config import (
     RANDOM_STATE,
     load_graph_api_key,
 )
-from demo_dataset import DEMO_DEFAULT_ROWS, DEMO_DEFAULT_SEED, generate_demo_dataset
+from demo_dataset import (
+    DEMO_DEFAULT_ROWS,
+    DEMO_DEFAULT_SEED,
+    generate_demo_dataset,
+    resolve_demo_run_seed,
+)
 from pipeline import run_live_pipeline, run_modeling
 from train_model import TrainConfig
 from ui_helpers import (
@@ -58,10 +63,14 @@ def _init_state() -> None:
         "training_result": None,
         "live_dataset_path": None,
         "live_log": [],
+        "used_demo_seed": DEMO_DEFAULT_SEED,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+    pending_seed = st.session_state.pop("pending_demo_seed", None)
+    if pending_seed is not None:
+        st.session_state.demo_seed = int(pending_seed)
     if st.session_state.dataset is None:
         _load_demo_dataset(DEMO_DEFAULT_ROWS, DEMO_DEFAULT_SEED)
 
@@ -187,17 +196,29 @@ def _render_train_tab() -> None:
             step=50,
             key="demo_rows",
         )
+        fresh_demo_draw = st.checkbox(
+            "New random draw on each run",
+            value=True,
+            key="fresh_demo_draw",
+            help=(
+                "When enabled, Run modeling draws a new demo seed so each click "
+                "builds a fresh synthetic dataset. Uncheck to reuse the seed below."
+            ),
+        )
         demo_seed = demo_cols[1].number_input(
             "Demo seed",
             min_value=0,
             value=DEMO_DEFAULT_SEED,
             step=1,
             key="demo_seed",
+            disabled=bool(fresh_demo_draw),
         )
         if st.button("Load demo dataset", key="load_demo"):
             frame = _load_demo_dataset(int(n_rows), int(demo_seed))
+            st.session_state.used_demo_seed = int(demo_seed)
         elif frame is None or not str(st.session_state.dataset_label).startswith("Demo"):
             frame = _load_demo_dataset(int(n_rows), int(demo_seed))
+            st.session_state.used_demo_seed = int(demo_seed)
     elif source == DATA_SOURCE_UPLOAD:
         uploaded = st.file_uploader("Features CSV", type=["csv"], key="feature_upload")
         if uploaded is not None:
@@ -233,6 +254,29 @@ def _render_train_tab() -> None:
     run_disabled = bool(errors) or config.test_ratio <= 0
     if st.button("Run modeling", type="primary", key="run_modeling", disabled=run_disabled):
         assert frame is not None
+        used_seed = int(config.random_state)
+        if source == DATA_SOURCE_DEMO:
+            fresh_draw = bool(st.session_state.get("fresh_demo_draw", True))
+            used_seed = resolve_demo_run_seed(
+                fresh_draw=fresh_draw,
+                fixed_seed=int(st.session_state.get("demo_seed", DEMO_DEFAULT_SEED)),
+            )
+            demo_rows = int(st.session_state.get("demo_rows", DEMO_DEFAULT_ROWS))
+            frame = _load_demo_dataset(demo_rows, used_seed)
+            st.session_state.used_demo_seed = used_seed
+            st.session_state.pending_demo_seed = used_seed
+            if fresh_draw:
+                config = TrainConfig(
+                    split_strategy=config.split_strategy,
+                    train_ratio=config.train_ratio,
+                    val_ratio=config.val_ratio,
+                    test_ratio=config.test_ratio,
+                    false_negative_cost=config.false_negative_cost,
+                    false_positive_cost=config.false_positive_cost,
+                    calibrate=config.calibrate,
+                    search_preset=config.search_preset,
+                    random_state=used_seed,
+                )
         with st.spinner("Training, calibrating, and evaluating the model..."):
             try:
                 result = run_modeling(
@@ -246,7 +290,7 @@ def _render_train_tab() -> None:
         st.session_state.training_result = result
         st.success(
             "Modeling finished. Open the Results tab to inspect metrics, "
-            "or the Predict tab to score accounts."
+            f"or the Predict tab to score accounts. Seed used: {used_seed}."
         )
 
 
@@ -275,6 +319,10 @@ def _render_results_tab() -> None:
     row3 = st.columns(2)
     row3[0].metric("Always-negative baseline cost", f"{cards['always_negative_cost']:.1f}")
     row3[1].metric("Always-positive baseline cost", f"{cards['always_positive_cost']:.1f}")
+    train_config = result.metadata.get("train_config") or {}
+    used_seed = st.session_state.get("used_demo_seed", train_config.get("random_state"))
+    if used_seed is not None:
+        st.caption(f"Seed used for this run: {used_seed}")
     st.caption("The decision threshold is selected strictly on validation business cost.")
 
     chart_left, chart_right = st.columns(2)

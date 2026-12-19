@@ -11,6 +11,7 @@ from typing import Any
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
+from demo_dataset import resolve_demo_run_seed
 from desktop_launcher import APP_NAME, icon_path
 from desktop_worker import ModelingRequest, ModelingWorker
 from train_model import TrainingResult
@@ -39,6 +40,7 @@ class DesktopApp:
         self.worker = ModelingWorker()
         self.result: TrainingResult | None = None
         self.csv_path: str | None = None
+        self.last_run_seed: int | None = None
         self.live_history: list[tuple[int, float]] = []
         self._chart_dirty = False
         self._poll_after: str | None = None
@@ -238,19 +240,22 @@ class DesktopApp:
         self.fn_cost_var = tk.StringVar(value="5")
         self.fp_cost_var = tk.StringVar(value="1")
         self.seed_var = tk.StringVar(value="42")
+        self.random_draw_var = tk.BooleanVar(value=True)
         self.api_key_var = tk.StringVar(value="")
         self.max_pages_var = tk.StringVar(value="5")
 
         row1 = tk.Frame(self.advanced)
         row1.pack(fill="x", padx=8, pady=6)
         tk.Label(row1, text="Source").pack(side="left")
-        ttk.Combobox(
+        self.source_combo = ttk.Combobox(
             row1,
             textvariable=self.source_var,
             values=("demo", "csv", "live"),
             width=10,
             state="readonly",
-        ).pack(side="left", padx=6)
+        )
+        self.source_combo.pack(side="left", padx=6)
+        self.source_combo.bind("<<ComboboxSelected>>", lambda _event: self._sync_seed_controls())
         tk.Button(row1, text="Choisir un CSV", command=self.choose_csv).pack(side="left", padx=6)
         tk.Label(row1, text="Recherche").pack(side="left", padx=(16, 0))
         ttk.Combobox(
@@ -279,11 +284,37 @@ class DesktopApp:
         tk.Label(row2, text="Coût FP").pack(side="left", padx=(12, 4))
         tk.Entry(row2, textvariable=self.fp_cost_var, width=6).pack(side="left")
         tk.Label(row2, text="Seed").pack(side="left", padx=(12, 4))
-        tk.Entry(row2, textvariable=self.seed_var, width=6).pack(side="left")
+        self.seed_entry = tk.Entry(row2, textvariable=self.seed_var, width=10)
+        self.seed_entry.pack(side="left")
         tk.Label(row2, text="Clé Graph").pack(side="left", padx=(12, 4))
         tk.Entry(row2, textvariable=self.api_key_var, width=18, show="*").pack(side="left")
         tk.Label(row2, text="Pages").pack(side="left", padx=(12, 4))
         tk.Entry(row2, textvariable=self.max_pages_var, width=5).pack(side="left")
+
+        row3 = tk.Frame(self.advanced)
+        row3.pack(fill="x", padx=8, pady=(0, 8))
+        self.random_draw_check = tk.Checkbutton(
+            row3,
+            text="Nouveau tirage aléatoire à chaque lancement",
+            variable=self.random_draw_var,
+            command=self._sync_seed_controls,
+        )
+        self.random_draw_check.pack(side="left")
+        self._sync_seed_controls()
+
+    def _fresh_demo_draw_enabled(self) -> bool:
+        return self.source_var.get() == "demo" and bool(self.random_draw_var.get())
+
+    def _sync_seed_controls(self) -> None:
+        demo_source = self.source_var.get() == "demo"
+        if demo_source:
+            self.random_draw_check.configure(state="normal")
+        else:
+            self.random_draw_check.configure(state="disabled")
+        if self._fresh_demo_draw_enabled():
+            self.seed_entry.configure(state="disabled")
+        else:
+            self.seed_entry.configure(state="normal")
 
     def toggle_advanced(self) -> None:
         if self.advanced_visible:
@@ -300,16 +331,33 @@ class DesktopApp:
         if path:
             self.csv_path = path
             self.source_var.set("csv")
+            self._sync_seed_controls()
             self.status_var.set(f"CSV sélectionné : {Path(path).name}")
+
+    def _resolved_run_seed(self) -> int:
+        raw_seed = (self.seed_var.get() or "42").strip()
+        try:
+            fixed_seed = int(raw_seed)
+        except ValueError as error:
+            raise ValueError("Le seed doit être un entier.") from error
+        seed = resolve_demo_run_seed(
+            fresh_draw=self._fresh_demo_draw_enabled(),
+            fixed_seed=fixed_seed,
+        )
+        self.seed_var.set(str(seed))
+        self.last_run_seed = seed
+        return seed
 
     def _request_from_form(self) -> ModelingRequest:
         train_ratio = 0.70
         val_ratio = 0.15
+        seed = self._resolved_run_seed()
         return ModelingRequest(
             data_source=self.source_var.get(),
             csv_path=self.csv_path,
             graph_api_key=self.api_key_var.get().strip() or None,
             live_max_pages=int(self.max_pages_var.get() or 5),
+            demo_seed=seed,
             split_strategy=self.split_var.get(),
             train_ratio=train_ratio,
             val_ratio=val_ratio,
@@ -318,7 +366,7 @@ class DesktopApp:
             false_positive_cost=float(self.fp_cost_var.get() or 1),
             calibrate=bool(self.calibrate_var.get()),
             search_preset=self.search_var.get(),
-            random_state=int(self.seed_var.get() or 42),
+            random_state=seed,
         )
 
     def start_modeling(self) -> None:
@@ -335,6 +383,8 @@ class DesktopApp:
         self.kpi_var.set("Modélisation en cours...")
         self.progress["value"] = 0
         self._append_feed("Démarrage de la modélisation")
+        self._append_feed(f"Seed utilisé : {request.random_state}")
+        self.status_var.set(f"Modélisation en cours (seed {request.random_state})")
         self._set_running_state()
         self.worker.start(request)
         self._poll_worker()
@@ -439,6 +489,7 @@ class DesktopApp:
                     f"Coût métier test : {cards['business_cost']:.1f}",
                     f"Baseline toujours négatif : {cards['always_negative_cost']:.1f}",
                     f"Baseline toujours positif : {cards['always_positive_cost']:.1f}",
+                    f"Seed : {self.last_run_seed if self.last_run_seed is not None else 'n/a'}",
                 ]
             )
         )

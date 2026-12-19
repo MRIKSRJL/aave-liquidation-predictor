@@ -27,7 +27,7 @@ Windows users can run the app without a terminal.
 1. Open the latest **Windows desktop executable** workflow run on GitHub Actions.
 2. Download the `AaveLiquidationPredictor-windows` artifact.
 3. Place `AaveLiquidationPredictor.exe` on the Desktop and double-click it.
-4. Click **Modéliser**. The built-in demo dataset is used automatically, and progress is shown live in the window.
+4. Click **Modéliser**. The built-in demo dataset is used automatically, and progress is shown live in the window. By default each click draws a new random seed, which is shown in the live log so an interesting run can be reproduced later.
 
 ### Option B — create a Desktop shortcut from a clone
 
@@ -36,7 +36,7 @@ Windows users can run the app without a terminal.
 3. Double-click the new **Aave Liquidation Predictor** icon on the Desktop.
 4. Click **Modéliser**.
 
-Advanced options (CSV upload, The Graph, costs, calibration, search preset) stay inside **Paramètres avancés**. After training, use **Scorer** to evaluate one account.
+Advanced options (CSV upload, The Graph, costs, calibration, search preset, and the demo random-draw toggle) stay inside **Paramètres avancés**. Uncheck **Nouveau tirage aléatoire à chaque lancement** to reuse the fixed seed. After training, use **Scorer** to evaluate one account.
 
 To rebuild the `.exe` locally on Windows:
 
@@ -54,7 +54,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Open the local URL shown in the terminal. Keep **Demo dataset** selected and click **Run modeling**. That path uses a built-in synthetic Aave-style table, so you can train, inspect results, and score accounts without a `GRAPH_API_KEY`.
+Open the local URL shown in the terminal. Keep **Demo dataset** selected and click **Run modeling**. That path uses a built-in synthetic Aave-style table, so you can train, inspect results, and score accounts without a `GRAPH_API_KEY`. By default each run draws a new demo seed; uncheck **New random draw on each run** to keep a fixed seed.
 
 The UI also accepts an uploaded or local features CSV, optional live extraction from The Graph, and saved artifacts in `artifacts/`.
 
