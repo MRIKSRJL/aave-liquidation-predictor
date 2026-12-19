@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,13 @@ from queries import (
 )
 
 LOGGER = logging.getLogger(__name__)
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def notify_progress(callback: ProgressCallback | None, payload: dict[str, Any]) -> None:
+    """Invoke an optional progress callback used by the web UI."""
+    if callback is not None:
+        callback(payload)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -205,6 +213,7 @@ def extract_healthy_accounts(
     resume: bool = True,
     overwrite: bool = False,
     sleep_seconds: float = SLEEP_BETWEEN_PAGES_SECONDS,
+    progress_callback: ProgressCallback | None = None,
 ) -> int:
     page_size = _clamp_page_size(page_size)
     ckpt_path = checkpoint_path(checkpoint_dir, "extract_healthy")
@@ -283,10 +292,32 @@ def extract_healthy_accounts(
             last_id,
             resolved_block,
         )
+        notify_progress(
+            progress_callback,
+            {
+                "stage": "healthy",
+                "pages_completed": pages_completed,
+                "pages_this_run": pages_this_run,
+                "max_pages": max_pages,
+                "written": written,
+                "total_written": total_written,
+                "cursor": last_id,
+                "snapshot_block": resolved_block,
+            },
+        )
         if sleep_seconds:
             time.sleep(sleep_seconds)
 
     LOGGER.info("Healthy extraction finished; wrote %s new accounts", total_written)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "healthy",
+            "done": True,
+            "total_written": total_written,
+            "pages_completed": pages_completed,
+        },
+    )
     return total_written
 
 

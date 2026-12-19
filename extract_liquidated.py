@@ -25,7 +25,12 @@ from config import (
     MAX_PAGE_SIZE,
     SLEEP_BETWEEN_PAGES_SECONDS,
 )
-from extract import enrich_account_snapshot, fetch_remaining_positions
+from extract import (
+    ProgressCallback,
+    enrich_account_snapshot,
+    fetch_remaining_positions,
+    notify_progress,
+)
 from graph_client import GraphClient
 from logging_config import configure_logging
 from queries import ACCOUNTS_AT_BLOCK_QUERY, LIQUIDATION_EVENTS_QUERY
@@ -197,6 +202,7 @@ def extract_liquidated_accounts(
     overwrite: bool = False,
     keep_all_events: bool = False,
     sleep_seconds: float = SLEEP_BETWEEN_PAGES_SECONDS,
+    progress_callback: ProgressCallback | None = None,
 ) -> int:
     page_size = _clamp_page_size(page_size)
     ckpt_path = checkpoint_path(checkpoint_dir, "extract_liquidated")
@@ -266,10 +272,32 @@ def extract_liquidated_accounts(
             written,
             last_id,
         )
+        notify_progress(
+            progress_callback,
+            {
+                "stage": "liquidated",
+                "pages_completed": pages_completed,
+                "pages_this_run": pages_this_run,
+                "max_pages": max_pages,
+                "written": written,
+                "total_written": total_written,
+                "cursor": last_id,
+                "events": len(events),
+            },
+        )
         if sleep_seconds:
             time.sleep(sleep_seconds)
 
     LOGGER.info("Liquidated extraction finished; wrote %s snapshots", total_written)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "liquidated",
+            "done": True,
+            "total_written": total_written,
+            "pages_completed": pages_completed,
+        },
+    )
     return total_written
 
 

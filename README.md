@@ -14,7 +14,49 @@ End-to-end machine learning pipeline for liquidation-risk detection on Aave V3 (
 - Liquidated accounts are snapshotted at `blockNumber - 1` so features describe pre-liquidation state.
 - Feature engineering uses subgraph USD prices from the snapshot block, computes a true Health Factor, and applies the same inclusion rules to healthy and liquidated accounts.
 - Training uses a temporal split when timestamps exist, selects hyperparameters and the decision threshold on validation data, calibrates probabilities, and evaluates once on the test set.
+- A Windows desktop app opens in its own window: double-click the shortcut or `.exe`, then click **Modéliser**.
+- A Streamlit UI (`streamlit run app.py`) remains available for browser-based runs.
 - Published metrics from earlier snapshot-biased runs are historical only. Re-extract pre-liquidation data and retrain before treating any score as a benchmark.
+
+## Quickstart: desktop application
+
+Windows users can run the app without a terminal.
+
+### Option A — download the standalone `.exe`
+
+1. Open the latest **Windows desktop executable** workflow run on GitHub Actions.
+2. Download the `AaveLiquidationPredictor-windows` artifact.
+3. Place `AaveLiquidationPredictor.exe` on the Desktop and double-click it.
+4. Click **Modéliser**. The built-in demo dataset is used automatically, and progress is shown live in the window.
+
+### Option B — create a Desktop shortcut from a clone
+
+1. Install Python 3.10+ and `pip install -r requirements.txt`.
+2. Double-click `Creer_raccourci_Bureau.bat`.
+3. Double-click the new **Aave Liquidation Predictor** icon on the Desktop.
+4. Click **Modéliser**.
+
+Advanced options (CSV upload, The Graph, costs, calibration, search preset) stay inside **Paramètres avancés**. After training, use **Scorer** to evaluate one account.
+
+To rebuild the `.exe` locally on Windows:
+
+```powershell
+pip install -r requirements.txt pyinstaller pillow
+powershell -ExecutionPolicy Bypass -File installer/build_windows.ps1
+```
+
+## Quickstart: web interface
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Open the local URL shown in the terminal. Keep **Demo dataset** selected and click **Run modeling**. That path uses a built-in synthetic Aave-style table, so you can train, inspect results, and score accounts without a `GRAPH_API_KEY`.
+
+The UI also accepts an uploaded or local features CSV, optional live extraction from The Graph, and saved artifacts in `artifacts/`.
 
 ## Why This Project
 
@@ -66,10 +108,29 @@ Default pricing uses `inputTokenPriceUSD` / `lastPriceUSD` captured at the snaps
 
 `predict.py` loads those artifacts and writes calibrated probabilities.
 
+### 4) Web interface
+
+`app.py` is a Streamlit front end over the same Python functions used by the CLI:
+
+- **Model**: 1-click demo training, CSV upload, or a local feature file, with optional split, cost, calibration, search, and seed controls
+- **Results**: PR-AUC, ROC-AUC, validation-selected threshold, business cost versus trivial baselines, diagnostic charts, and artifact / prediction export
+- **Predict**: single-account form or batch CSV scoring from the in-session model or saved artifacts
+- **Live pipeline**: optional extraction and feature engineering from The Graph, with page limits, resume, and progress feedback
+
 ## Project Structure
 
 ```text
 .
+|- app.py
+|- desktop_app.py
+|- desktop_ui.py
+|- desktop_worker.py
+|- desktop_launcher.py
+|- demo_dataset.py
+|- pipeline.py
+|- ui_helpers.py
+|- installer/
+|- Creer_raccourci_Bureau.bat
 |- extract.py
 |- extract_liquidated.py
 |- feature_engineering.py
@@ -104,6 +165,8 @@ source .venv/bin/activate
 pip install -r requirements-dev.txt
 ```
 
+`requirements.txt` is enough to launch the UI. Use `requirements-dev.txt` to run lint and tests.
+
 ## Environment Variables
 
 ```bash
@@ -120,6 +183,8 @@ The placeholder `your_graph_api_key_here` is rejected by the extraction prefligh
 
 ## Run the Pipeline
 
+CLI workflow:
+
 ```bash
 python extract.py --max-pages 5
 python extract_liquidated.py --max-pages 5
@@ -127,6 +192,8 @@ python feature_engineering.py
 python train_model.py
 python predict.py --input aave_dataset_advanced.csv --output predictions.csv
 ```
+
+The same steps are available in the Streamlit UI.
 
 Useful extraction flags:
 
@@ -164,7 +231,7 @@ ruff format --check .
 pytest
 ```
 
-Tests mock The Graph and do not require a live API key.
+Tests mock The Graph and do not require a live API key. Streamlit coverage uses `AppTest` and the built-in demo dataset.
 
 ## Security Notes
 
