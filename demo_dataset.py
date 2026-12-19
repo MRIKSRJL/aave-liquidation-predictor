@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+
 import numpy as np
 import pandas as pd
 
@@ -10,6 +12,26 @@ DEMO_DEFAULT_SEED = 42
 DEMO_POSITIVE_RATE = 0.08
 DEMO_START_TIMESTAMP = 1_700_000_000
 DEMO_SECONDS_BETWEEN_ROWS = 3_600
+DEMO_SEED_MAX = 2_147_483_647
+
+
+def draw_fresh_demo_seed() -> int:
+    """Return a new non-negative seed suitable for NumPy and model training."""
+    return secrets.randbelow(DEMO_SEED_MAX) + 1
+
+
+def resolve_demo_run_seed(*, fresh_draw: bool, fixed_seed: int) -> int:
+    """Pick a demo/training seed for one modeling run.
+
+    ``fresh_draw`` draws a new seed so consecutive demo clicks produce distinct
+    synthetic datasets. Otherwise the caller-supplied seed is reused.
+    """
+    if fresh_draw:
+        return draw_fresh_demo_seed()
+    seed = int(fixed_seed)
+    if seed < 0:
+        raise ValueError("Le seed doit être un entier positif ou nul.")
+    return seed
 
 
 def generate_demo_dataset(

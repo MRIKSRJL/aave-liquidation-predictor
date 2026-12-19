@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from demo_dataset import generate_demo_dataset
+from demo_dataset import generate_demo_dataset, resolve_demo_run_seed
 from train_model import FEATURE_COLUMNS, split_train_val_test
 from ui_helpers import validate_training_frame
 
@@ -19,6 +19,26 @@ def test_demo_dataset_has_required_columns_and_both_classes() -> None:
 def test_demo_dataset_is_deterministic() -> None:
     left = generate_demo_dataset(n_rows=80, seed=11)
     right = generate_demo_dataset(n_rows=80, seed=11)
+    assert left.equals(right)
+
+
+def test_fresh_demo_seed_draws_are_distinct() -> None:
+    first = resolve_demo_run_seed(fresh_draw=True, fixed_seed=42)
+    second = resolve_demo_run_seed(fresh_draw=True, fixed_seed=42)
+    if first == second:
+        second = resolve_demo_run_seed(fresh_draw=True, fixed_seed=42)
+    assert first != second
+    left = generate_demo_dataset(n_rows=80, seed=first)
+    right = generate_demo_dataset(n_rows=80, seed=second)
+    assert not left.equals(right)
+
+
+def test_fixed_demo_seed_stays_reproducible() -> None:
+    first = resolve_demo_run_seed(fresh_draw=False, fixed_seed=42)
+    second = resolve_demo_run_seed(fresh_draw=False, fixed_seed=42)
+    assert first == second == 42
+    left = generate_demo_dataset(n_rows=80, seed=first)
+    right = generate_demo_dataset(n_rows=80, seed=second)
     assert left.equals(right)
 
 
