@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,13 @@ from config import (
 from logging_config import configure_logging
 
 LOGGER = logging.getLogger(__name__)
+ProgressCallback = Callable[[dict[str, Any]], None]
+CancelCheck = Callable[[], bool]
+
+
+class ModelingCancelled(RuntimeError):
+    """Raised when a desktop or UI modeling run is cancelled by the user."""
+
 
 FEATURE_COLUMNS = [
     "total_collateral_usd",
@@ -269,21 +278,96 @@ def split_train_val_test(
     return train, valid, test, "stratified"
 
 
+def notify_progress(callback: ProgressCallback | None, payload: dict[str, Any]) -> None:
+    """Send a progress event to an optional UI callback."""
+    if callback is not None:
+        callback(payload)
+
+
+def raise_if_cancelled(cancel_check: CancelCheck | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise ModelingCancelled("Modeling cancelled")
+
+
+class IterationProgressCallback(xgb.callback.TrainingCallback):
+    """Stream boosting-round metrics and honor cancellation requests."""
+
+    def __init__(
+        self,
+        *,
+        progress_callback: ProgressCallback | None,
+        cancel_check: CancelCheck | None,
+        trial_index: int,
+        trial_count: int,
+        strategy: str,
+        params: dict[str, Any],
+        n_estimators: int,
+    ) -> None:
+        self.progress_callback = progress_callback
+        self.cancel_check = cancel_check
+        self.trial_index = trial_index
+        self.trial_count = trial_count
+        self.strategy = strategy
+        self.params = params
+        self.n_estimators = n_estimators
+        self.cancelled = False
+
+    def after_iteration(self, model: Any, epoch: int, evals_log: dict[str, Any]) -> bool:
+        del model
+        if self.cancel_check is not None and self.cancel_check():
+            self.cancelled = True
+            return True
+        metric_value = None
+        validation_log = evals_log.get("validation_1") or evals_log.get("validation_0") or {}
+        series = validation_log.get("aucpr") or validation_log.get("logloss") or []
+        if series:
+            metric_value = float(series[-1])
+        trial_base = 0.22 + 0.58 * ((self.trial_index - 1) / max(self.trial_count, 1))
+        trial_span = 0.58 / max(self.trial_count, 1)
+        progress = trial_base + trial_span * ((epoch + 1) / max(self.n_estimators, 1))
+        notify_progress(
+            self.progress_callback,
+            {
+                "stage": "training",
+                "trial_index": self.trial_index,
+                "trial_count": self.trial_count,
+                "iteration": epoch + 1,
+                "n_estimators": self.n_estimators,
+                "strategy": self.strategy,
+                "params": self.params,
+                "val_pr_auc": metric_value,
+                "progress": progress,
+                "iteration_event": True,
+                "message": (
+                    f"Essai {self.trial_index}/{self.trial_count} · "
+                    f"itération {epoch + 1}/{self.n_estimators}"
+                ),
+            },
+        )
+        # Yield so a desktop UI thread can refresh live progress.
+        time.sleep(0.004)
+        return False
+
+
 def build_model(
     scale_pos_weight: float,
     params: dict[str, Any],
     random_state: int = RANDOM_STATE,
+    callbacks: list[Any] | None = None,
 ) -> xgb.XGBClassifier:
-    return xgb.XGBClassifier(
-        objective="binary:logistic",
-        scale_pos_weight=scale_pos_weight,
-        max_depth=int(params["max_depth"]),
-        learning_rate=float(params["learning_rate"]),
-        n_estimators=int(params["n_estimators"]),
-        random_state=random_state,
-        eval_metric="aucpr",
-        n_jobs=1,
-    )
+    kwargs: dict[str, Any] = {
+        "objective": "binary:logistic",
+        "scale_pos_weight": scale_pos_weight,
+        "max_depth": int(params["max_depth"]),
+        "learning_rate": float(params["learning_rate"]),
+        "n_estimators": int(params["n_estimators"]),
+        "random_state": random_state,
+        "eval_metric": "aucpr",
+        "n_jobs": 1,
+    }
+    if callbacks:
+        kwargs["callbacks"] = callbacks
+    return xgb.XGBClassifier(**kwargs)
 
 
 def undersample_training_set(
@@ -478,12 +562,32 @@ def train_from_frame(
     frame: pd.DataFrame,
     artifacts_dir: Path | None = None,
     config: TrainConfig | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> TrainingResult:
     """Train from an in-memory feature table and optionally persist artifacts."""
     resolved = config or TrainConfig()
     resolved.validate()
+    raise_if_cancelled(cancel_check)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "features",
+            "message": "Préparation des variables du modèle",
+            "progress": 0.12,
+        },
+    )
     modeling = _prepare_modeling_frame(frame)
 
+    raise_if_cancelled(cancel_check)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "split",
+            "message": "Découpage train / validation / test",
+            "progress": 0.18,
+        },
+    )
     train_df, val_df, test_df, split_name = split_train_val_test(
         modeling,
         random_state=resolved.random_state,
@@ -498,6 +602,19 @@ def train_from_frame(
         len(train_df),
         len(val_df),
         len(test_df),
+    )
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "split",
+            "done": True,
+            "message": f"Découpage terminé ({split_name})",
+            "split": split_name,
+            "train": int(len(train_df)),
+            "validation": int(len(val_df)),
+            "test": int(len(test_df)),
+            "progress": 0.22,
+        },
     )
 
     x_train = train_df[FEATURE_COLUMNS]
@@ -514,18 +631,76 @@ def train_from_frame(
     scale_pos_weight = negative_count / positive_count
 
     preset = SEARCH_PRESETS[resolved.search_preset]
+    trial_count = len(preset["grid"]) * len(preset["strategies"])
     best_candidate: dict[str, Any] | None = None
+    trial_index = 0
     for params in preset["grid"]:
         for strategy in preset["strategies"]:
+            trial_index += 1
+            raise_if_cancelled(cancel_check)
+            notify_progress(
+                progress_callback,
+                {
+                    "stage": "training",
+                    "message": (
+                        f"Entraînement XGBoost · essai {trial_index}/{trial_count} ({strategy})"
+                    ),
+                    "trial_index": trial_index,
+                    "trial_count": trial_count,
+                    "progress": 0.22 + 0.58 * ((trial_index - 1) / max(trial_count, 1)),
+                },
+            )
+            iteration_callback = None
+            callbacks = None
+            if progress_callback is not None or cancel_check is not None:
+                iteration_callback = IterationProgressCallback(
+                    progress_callback=progress_callback,
+                    cancel_check=cancel_check,
+                    trial_index=trial_index,
+                    trial_count=trial_count,
+                    strategy=strategy,
+                    params=params,
+                    n_estimators=int(params["n_estimators"]),
+                )
+                callbacks = [iteration_callback]
             if strategy == "scale_pos_weight":
-                model = build_model(scale_pos_weight, params, random_state=resolved.random_state)
-                model.fit(x_train, y_train)
+                model = build_model(
+                    scale_pos_weight,
+                    params,
+                    random_state=resolved.random_state,
+                    callbacks=callbacks,
+                )
+                if callbacks:
+                    model.fit(
+                        x_train,
+                        y_train,
+                        eval_set=[(x_train, y_train), (x_val, y_val)],
+                        verbose=False,
+                    )
+                else:
+                    model.fit(x_train, y_train)
             else:
                 x_balanced, y_balanced = undersample_training_set(
                     x_train, y_train, random_state=resolved.random_state
                 )
-                model = build_model(1.0, params, random_state=resolved.random_state)
-                model.fit(x_balanced, y_balanced)
+                model = build_model(
+                    1.0,
+                    params,
+                    random_state=resolved.random_state,
+                    callbacks=callbacks,
+                )
+                if callbacks:
+                    model.fit(
+                        x_balanced,
+                        y_balanced,
+                        eval_set=[(x_balanced, y_balanced), (x_val, y_val)],
+                        verbose=False,
+                    )
+                else:
+                    model.fit(x_balanced, y_balanced)
+            if iteration_callback is not None and iteration_callback.cancelled:
+                raise ModelingCancelled("Modeling cancelled")
+            raise_if_cancelled(cancel_check)
             val_scores = model.predict_proba(x_val)[:, 1]
             val_pr_auc = float(average_precision_score(y_val, val_scores))
             LOGGER.info(
@@ -533,6 +708,20 @@ def train_from_frame(
                 strategy,
                 params,
                 val_pr_auc,
+            )
+            notify_progress(
+                progress_callback,
+                {
+                    "stage": "training",
+                    "trial_done": True,
+                    "trial_index": trial_index,
+                    "trial_count": trial_count,
+                    "val_pr_auc": val_pr_auc,
+                    "progress": 0.22 + 0.58 * (trial_index / max(trial_count, 1)),
+                    "message": (
+                        f"Essai {trial_index}/{trial_count} terminé · PR-AUC val {val_pr_auc:.3f}"
+                    ),
+                },
             )
             if best_candidate is None or val_pr_auc > best_candidate["val_pr_auc"]:
                 best_candidate = {
@@ -544,6 +733,15 @@ def train_from_frame(
                 }
 
     assert best_candidate is not None
+    raise_if_cancelled(cancel_check)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "calibration",
+            "message": "Calibration et sélection du seuil sur la validation",
+            "progress": 0.84,
+        },
+    )
     if resolved.calibrate:
         calibrator = SigmoidCalibrator().fit(best_candidate["val_scores"], y_val)
     else:
@@ -564,6 +762,15 @@ def train_from_frame(
         thresholds=COST_CURVE_THRESHOLDS,
     )["sweep"]
 
+    raise_if_cancelled(cancel_check)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "evaluation",
+            "message": "Évaluation finale sur le jeu de test",
+            "progress": 0.92,
+        },
+    )
     raw_test_scores = best_candidate["model"].predict_proba(x_test)[:, 1]
     calibrated_test = calibrator.predict(raw_test_scores)
     test_metrics = evaluate_predictions(
@@ -628,6 +835,15 @@ def train_from_frame(
     }
     if artifacts_dir is not None:
         save_artifacts(artifacts_dir, best_candidate["model"], calibrator, metadata)
+    notify_progress(
+        progress_callback,
+        {
+            "stage": "done",
+            "message": "Modélisation terminée",
+            "progress": 1.0,
+            "pr_auc": test_metrics["pr_auc"],
+        },
+    )
     return TrainingResult(
         model=best_candidate["model"],
         calibrator=calibrator,

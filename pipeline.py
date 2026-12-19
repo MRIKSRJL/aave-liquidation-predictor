@@ -114,7 +114,15 @@ def run_modeling(
     *,
     artifacts_dir: Path | str | None = DEFAULT_ARTIFACTS_DIR,
     config: TrainConfig | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> TrainingResult:
     """Train, calibrate, and evaluate a model from a feature table."""
     resolved_dir = None if artifacts_dir is None else Path(artifacts_dir)
-    return train_from_frame(frame, artifacts_dir=resolved_dir, config=config)
+    return train_from_frame(
+        frame,
+        artifacts_dir=resolved_dir,
+        config=config,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
