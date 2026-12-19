@@ -10,9 +10,9 @@ if (-not (Test-Path $Exe)) {
     throw "Expected executable was not produced: $Exe"
 }
 
-& $Exe --smoke
-if ($LASTEXITCODE -ne 0) {
-    throw "Desktop executable smoke check failed"
+$Smoke = Start-Process -FilePath $Exe -ArgumentList "--smoke" -Wait -PassThru
+if ($Smoke.ExitCode -ne 0) {
+    throw "Desktop executable smoke check failed with exit code $($Smoke.ExitCode)"
 }
 
 Write-Host "Built $Exe"

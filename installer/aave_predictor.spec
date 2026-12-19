@@ -1,9 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for the standalone Windows desktop executable."""
 
+import os
+
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
-datas = [("assets/app.ico", "assets")]
+ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
+ICON = os.path.join(ROOT, "assets", "app.ico")
+
+datas = [(ICON, "assets")]
 binaries = []
 hiddenimports = [
     "sklearn.utils._cython_blas",
@@ -11,16 +16,21 @@ hiddenimports = [
     "xgboost.sklearn",
     "matplotlib.backends.backend_tkagg",
 ]
-for package in ("xgboost", "sklearn", "matplotlib"):
-    collected = collect_all(package)
+def _keep_runtime_module(name: str) -> bool:
+    blocked = (".tests", ".testing", ".conftest")
+    return not any(token in name for token in blocked)
+
+
+for package in ("xgboost", "sklearn", "scipy", "matplotlib"):
+    collected = collect_all(package, filter_submodules=_keep_runtime_module)
     datas += collected[0]
     binaries += collected[1]
     hiddenimports += collected[2]
-hiddenimports += collect_submodules("sklearn")
+hiddenimports += collect_submodules("sklearn", filter=_keep_runtime_module)
 
 a = Analysis(
-    ["desktop_app.py"],
-    pathex=["."],
+    [os.path.join(ROOT, "desktop_app.py")],
+    pathex=[ROOT],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
@@ -50,5 +60,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon="assets/app.ico",
+    icon=ICON,
 )
